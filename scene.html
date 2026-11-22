@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    * { margin: 0; padding: 0; }
+    body { overflow: hidden; background: #1a1a2e; }
+    canvas { display: block; }
+  </style>
+</head>
+<body>
+<script type="importmap">
+{
+  "imports": {
+    "three": "/node_modules/three/build/three.module.js",
+    "three/addons/": "/node_modules/three/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+const W = 1280, H = 720;
+const FPS = 30;
+const FRAME_DELTA = 1 / FPS;
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setSize(W, H);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87CEEB);
+scene.fog = new THREE.Fog(0x87CEEB, 30, 80);
+
+const camera = new THREE.PerspectiveCamera(45, W / H, 0.1, 500);
+
+// Lighting
+const hemi = new THREE.HemisphereLight(0xffeeff, 0x448844, 0.9);
+scene.add(hemi);
+
+const sun = new THREE.DirectionalLight(0xffffff, 1.2);
+sun.position.set(10, 20, 10);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.near = 0.5;
+sun.shadow.camera.far = 100;
+sun.shadow.camera.left = -20;
+sun.shadow.camera.right = 20;
+sun.shadow.camera.top = 20;
+sun.shadow.camera.bottom = -20;
+scene.add(sun);
+
+// Ground - grass
+const groundGeo = new THREE.PlaneGeometry(200, 200, 20, 20);
+const groundMat = new THREE.MeshLambertMaterial({ color: 0x3a7d44 });
+const ground = new THREE.Mesh(groundGeo, groundMat);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// Ground lines (like a field)
+for (let i = -10; i <= 10; i += 2) {
+  const lineGeo = new THREE.PlaneGeometry(0.05, 50);
+  const lineMat = new THREE.MeshBasicMaterial({ color: 0x5a9d5a, transparent: true, opacity: 0.5 });
+  const line = new THREE.Mesh(lineGeo, lineMat);
+  line.rotation.x = -Math.PI / 2;
+  line.position.set(i, 0.001, 0);
+  scene.add(line);
+}
+
+// Baseball (sphere)
+const ballGeo = new THREE.SphereGeometry(0.07, 16, 16);
+const ballMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+const ball = new THREE.Mesh(ballGeo, ballMat);
+ball.castShadow = true;
+ball.visible = false;
+scene.add(ball);
+
+// Ball trajectory state
+let ballThrown = false;
+let ballVelX = 0, ballVelY = 0, ballVelZ = 0;
+
+// Clouds
+function makeCloud(x, y, z) {
+  const group = new THREE.Group();
+  const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.9 });
+  [[0,0,0,1.5], [-1.2,0,0,1], [1.2,0,0,1], [0,0.6,0,1.1]].forEach(([cx,cy,cz,r]) => {
+    const mesh = new THREE.Mesh(new THREE.SphereGeometry(r, 10, 8), mat);
+    mesh.position.set(cx, cy, cz);
+    group.add(mesh);
+  });
+  group.position.set(x, y, z);
+  scene.add(group);
+  return group;
+}
+makeCloud(-15, 12, -20);
+makeCloud(5, 14, -25);
+makeCloud(20, 11, -18);
+
+let model = null;
+let mixer = null;
+let actions = {};
+let totalFrames = 0;
+let phase = 'loading';
+
+// Camera tracking
+let camTargetX = 0;
+let camOffsetZ = 7;
+
+const loader = new GLTFLoader();
+loader.load('/models/Soldier.glb', (gltf) => {
+  model = gltf.scene;
+  model.traverse(child => {
+    if (child.isMesh) {
+      child.castShadow = true;
+      child.receiveShadow = true;
+    }
+  });
+  scene.add(model);
+
+  mixer = new THREE.AnimationMixer(model);
+  gltf.animations.forEach(clip => {
+    const action = mixer.clipAction(clip);
+    actions[clip.name] = action;
+  });
+
+  console.log('Animations:', Object.keys(actions));
+
+  // Start running
+  if (actions['Run']) {
+    actions['Run'].play();
+  } else if (actions['Walk']) {
+    actions['Walk'].play();
+  }
+
+  model.position.set(-8, 0, 0);
+  model.rotation.y = Math.PI / 2; // face right
+
+  phase = 'run';
+  window.isReady = true;
+}, undefined, (err) => {
+  console.error('Model load error:', err);
+  window.loadError = err.message;
+});
+
+// Deterministic frame advance — called by Puppeteer
+let frameCount = 0;
+// Phase durations in frames at 30fps
+const RUN_FRAMES = 150;    // 5s running
+const JUMP_FRAMES = 90;    // 3s jumping
+const THROW_FRAMES = 120;  // 4s throwing
+const TOTAL_FRAMES = RUN_FRAMES + JUMP_FRAMES + THROW_FRAMES;
+
+window.advanceFrame = function() {
+  if (!mixer || !model) return;
+
+  const f = frameCount;
+
+  if (f < RUN_FRAMES) {
+    // Running phase: move character forward
+    phase = 'run';
+    model.position.x += 0.12;
+    model.rotation.y = Math.PI / 2;
+
+    if (actions['Run'] && !actions['Run'].isRunning()) {
+      actions['Run'].play();
+    }
+
+  } else if (f < RUN_FRAMES + JUMP_FRAMES) {
+    // Jump phase: parabolic arc
+    phase = 'jump';
+    const jf = f - RUN_FRAMES;
+    const t = jf / JUMP_FRAMES;
+    model.position.y = Math.sin(t * Math.PI) * 2.5;
+    model.position.x += 0.08;
+
+  } else {
+    // Throw phase: stop, face camera, animate
+    phase = 'throw';
+    model.position.y = 0;
+
+    if (f === RUN_FRAMES + JUMP_FRAMES) {
+      // Switch to idle/TPose for throw
+      Object.values(actions).forEach(a => a.fadeOut(0.2));
+      if (actions['Idle']) {
+        actions['Idle'].reset().fadeIn(0.2).play();
+      }
+      model.rotation.y = -Math.PI / 4; // slight angle toward camera
+      // Set up ball for throw
+      ball.visible = true;
+      ball.position.copy(model.position).add(new THREE.Vector3(0.5, 1.6, 0));
+      ballThrown = false;
+    }
+
+    const tf = f - RUN_FRAMES - JUMP_FRAMES;
+    const throwProgress = tf / THROW_FRAMES;
+
+    if (!ballThrown && throwProgress > 0.3) {
+      // Release the ball
+      ballThrown = true;
+      ballVelX = 8;
+      ballVelY = 3;
+      ballVelZ = -2;
+    }
+
+    if (ballThrown) {
+      ball.position.x += ballVelX * FRAME_DELTA;
+      ball.position.y += ballVelY * FRAME_DELTA;
+      ball.position.z += ballVelZ * FRAME_DELTA;
+      ballVelY -= 9.8 * FRAME_DELTA; // gravity
+    } else {
+      // Wind-up: raise ball above head
+      const windupT = throwProgress / 0.3;
+      ball.position.copy(model.position).add(
+        new THREE.Vector3(0.5 - windupT * 0.3, 1.6 + windupT * 0.4, -windupT * 0.5)
+      );
+    }
+  }
+
+  // Smooth camera follow
+  const targetX = model.position.x;
+  camTargetX += (targetX - camTargetX) * 0.08;
+  camera.position.set(camTargetX, 2.5, model.position.z + camOffsetZ);
+  camera.lookAt(camTargetX, 1.2, model.position.z);
+
+  mixer.update(FRAME_DELTA);
+  renderer.render(scene, camera);
+  frameCount++;
+
+  return {
+    frameCount,
+    phase,
+    done: frameCount >= TOTAL_FRAMES,
+    totalFrames: TOTAL_FRAMES
+  };
+};
+
+// Initial render
+camera.position.set(0, 2.5, 7);
+camera.lookAt(0, 1, 0);
+renderer.render(scene, camera);
+</script>
+</body>
+</html>
