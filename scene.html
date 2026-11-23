@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <style>
     * { margin: 0; padding: 0; }
-    body { overflow: hidden; background: #1a1a2e; }
+    body { overflow: hidden; background: #87CEEB; }
     canvas { display: block; }
   </style>
 </head>
@@ -19,10 +19,11 @@
 </script>
 <script type="module">
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
 const W = 1280, H = 720;
 const FPS = 30;
-const FRAME_DELTA = 1 / FPS;
+const DT = 1 / FPS;
 
 const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
 renderer.setSize(W, H);
@@ -33,59 +34,55 @@ document.body.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x87CEEB);
-scene.fog = new THREE.Fog(0x87CEEB, 30, 80);
+scene.fog = new THREE.Fog(0x87CEEB, 40, 90);
 
 const camera = new THREE.PerspectiveCamera(45, W / H, 0.1, 500);
 
-// Lighting
-const hemi = new THREE.HemisphereLight(0xffeeff, 0x448844, 0.9);
+const hemi = new THREE.HemisphereLight(0xffeeff, 0x448844, 1.0);
 scene.add(hemi);
-const sun = new THREE.DirectionalLight(0xffffff, 1.2);
+const sun = new THREE.DirectionalLight(0xffffff, 1.5);
 sun.position.set(10, 20, 10);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 sun.shadow.camera.near = 0.5;
 sun.shadow.camera.far = 100;
-sun.shadow.camera.left = -20;
-sun.shadow.camera.right = 20;
-sun.shadow.camera.top = 20;
-sun.shadow.camera.bottom = -20;
+sun.shadow.camera.left = -25;
+sun.shadow.camera.right = 25;
+sun.shadow.camera.top = 25;
+sun.shadow.camera.bottom = -25;
 scene.add(sun);
 
-// Ground
 const ground = new THREE.Mesh(
-  new THREE.PlaneGeometry(200, 200, 20, 20),
+  new THREE.PlaneGeometry(200, 200),
   new THREE.MeshLambertMaterial({ color: 0x3a7d44 })
 );
 ground.rotation.x = -Math.PI / 2;
 ground.receiveShadow = true;
 scene.add(ground);
 
-for (let i = -10; i <= 10; i += 2) {
+// White lane lines
+for (let i = -6; i <= 6; i += 3) {
   const line = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.05, 50),
-    new THREE.MeshBasicMaterial({ color: 0x5a9d5a, transparent: true, opacity: 0.5 })
+    new THREE.PlaneGeometry(0.08, 60),
+    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.3 })
   );
   line.rotation.x = -Math.PI / 2;
   line.position.set(i, 0.001, 0);
   scene.add(line);
 }
 
-// Clouds
 function makeCloud(x, y, z) {
   const group = new THREE.Group();
   const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.9 });
   [[0,0,0,1.5],[-1.2,0,0,1],[1.2,0,0,1],[0,0.6,0,1.1]].forEach(([cx,cy,cz,r]) => {
     const m = new THREE.Mesh(new THREE.SphereGeometry(r, 10, 8), mat);
-    m.position.set(cx, cy, cz);
+    m.position.set(cx,cy,cz);
     group.add(m);
   });
-  group.position.set(x, y, z);
+  group.position.set(x,y,z);
   scene.add(group);
 }
-makeCloud(-15, 12, -20);
-makeCloud(5, 14, -25);
-makeCloud(20, 11, -18);
+makeCloud(-15,12,-20); makeCloud(5,14,-25); makeCloud(20,11,-18);
 
 // Baseball
 const ball = new THREE.Mesh(
@@ -96,344 +93,180 @@ ball.castShadow = true;
 ball.visible = false;
 scene.add(ball);
 let ballThrown = false;
-let ballVelX = 0, ballVelY = 0, ballVelZ = 0;
+let ballVX = 0, ballVY = 0, ballVZ = 0;
 
-// ---- Procedural human character ----
-const SKIN  = 0xFFD5AC; // skin tone
-const SHIRT = 0x1565C0; // blue shirt
-const PANTS = 0x2C3E50; // dark jeans
-const SHOES = 0x4A3728; // brown shoes
-const HAIR  = 0x3B2314; // dark brown hair
-
-function mkMat(c) { return new THREE.MeshLambertMaterial({ color: c }); }
-
-function addBox(w, h, d, color, parent, px=0, py=0, pz=0) {
-  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mkMat(color));
-  m.castShadow = true; m.receiveShadow = true;
-  m.position.set(px, py, pz);
-  parent.add(m);
-  return m;
+// === Mixamo animation retargeting ===
+// Thanh.glb uses bare bone names (Hips, Spine, RightHand, etc.)
+// Mixamo animation GLBs use "mixamorig:" prefix
+// Strip the prefix so tracks match the character's skeleton
+function retargetClip(clip) {
+  // Three.js GLTFLoader strips ':' from node names, so "mixamorig:Hips" → "mixamorigHips"
+  // Strip the "mixamorig" prefix so tracks match the character's bare bone names (Hips, Spine, etc.)
+  const tracks = clip.tracks.map(track => {
+    const name = track.name.replace(/^mixamorig/, '');
+    return new track.constructor(name, track.times, track.values, track.interpolation);
+  }).filter(track => {
+    // Remove root bone position to prevent double-movement (we control posX manually)
+    return !track.name.startsWith('Hips.position');
+  });
+  return new THREE.AnimationClip(clip.name, clip.duration, tracks);
 }
 
-function addCyl(rt, rb, h, color, parent, px=0, py=0, pz=0) {
-  const m = new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, h, 10), mkMat(color));
-  m.castShadow = true;
-  m.position.set(px, py, pz);
-  parent.add(m);
-  return m;
+const loader = new GLTFLoader();
+function loadGLTF(url) {
+  return new Promise((resolve, reject) => loader.load(url, resolve, undefined, reject));
 }
 
-function addSph(r, color, parent, px=0, py=0, pz=0) {
-  const m = new THREE.Mesh(new THREE.SphereGeometry(r, 10, 8), mkMat(color));
-  m.castShadow = true;
-  m.position.set(px, py, pz);
-  parent.add(m);
-  return m;
-}
+const RUN_DUR   = 5.0;
+const JUMP_DUR  = 2.5;
+const THROW_DUR = 5.0;
+const TOTAL_DUR = RUN_DUR + JUMP_DUR + THROW_DUR;
+const TOTAL_FRAMES = Math.ceil(TOTAL_DUR * FPS);
 
-// Root sits at ground level
-const humanRoot = new THREE.Group();
-scene.add(humanRoot);
-
-// Hips pivot (y=0.92)
-const hips = new THREE.Group();
-hips.position.y = 0.92;
-humanRoot.add(hips);
-addBox(0.28, 0.14, 0.17, PANTS, hips);
-
-// Spine pivot (from hips up)
-const spine = new THREE.Group();
-spine.position.y = 0.07;
-hips.add(spine);
-
-// Chest pivot
-const chest = new THREE.Group();
-chest.position.y = 0.22;
-spine.add(chest);
-addBox(0.30, 0.30, 0.17, SHIRT, chest);
-
-// Head + neck
-const neckGroup = new THREE.Group();
-neckGroup.position.y = 0.19;
-chest.add(neckGroup);
-addCyl(0.045, 0.045, 0.09, SKIN, neckGroup, 0, 0.045, 0);
-addSph(0.1, SKIN, neckGroup, 0, 0.14, 0);
-addSph(0.082, HAIR, neckGroup, 0, 0.225, -0.015); // hair
-
-// --- Left arm  (character's left = local +X side) ---
-// Shoulder pivot at top-left of chest
-const lShoulder = new THREE.Group();
-lShoulder.position.set(0.19, 0.1, 0);
-chest.add(lShoulder);
-addCyl(0.042, 0.038, 0.24, SHIRT, lShoulder, 0, -0.12, 0); // upper arm
-const lElbow = new THREE.Group();
-lElbow.position.y = -0.24;
-lShoulder.add(lElbow);
-addCyl(0.036, 0.030, 0.22, SKIN, lElbow, 0, -0.11, 0);
-addSph(0.042, SKIN, lElbow, 0, -0.24, 0); // left hand
-
-// --- Right arm (character's right = local -X side, throwing arm) ---
-const rShoulder = new THREE.Group();
-rShoulder.position.set(-0.19, 0.1, 0);
-chest.add(rShoulder);
-addCyl(0.042, 0.038, 0.24, SHIRT, rShoulder, 0, -0.12, 0); // upper arm
-const rElbow = new THREE.Group();
-rElbow.position.y = -0.24;
-rShoulder.add(rElbow);
-addCyl(0.036, 0.030, 0.22, SKIN, rElbow, 0, -0.11, 0);
-const rHand = addSph(0.042, SKIN, rElbow, 0, -0.24, 0); // right hand (holds ball)
-
-// --- Left leg ---
-const lHip = new THREE.Group();
-lHip.position.set(0.1, -0.07, 0);
-hips.add(lHip);
-addCyl(0.056, 0.050, 0.30, PANTS, lHip, 0, -0.15, 0);
-const lKnee = new THREE.Group();
-lKnee.position.y = -0.30;
-lHip.add(lKnee);
-addCyl(0.047, 0.040, 0.30, PANTS, lKnee, 0, -0.15, 0);
-addBox(0.11, 0.07, 0.19, SHOES, lKnee, 0, -0.33, 0.04);
-
-// --- Right leg ---
-const rHip = new THREE.Group();
-rHip.position.set(-0.1, -0.07, 0);
-hips.add(rHip);
-addCyl(0.056, 0.050, 0.30, PANTS, rHip, 0, -0.15, 0);
-const rKnee = new THREE.Group();
-rKnee.position.y = -0.30;
-rHip.add(rKnee);
-addCyl(0.047, 0.040, 0.30, PANTS, rKnee, 0, -0.15, 0);
-addBox(0.11, 0.07, 0.19, SHOES, rKnee, 0, -0.33, 0.04);
-
-// ---- Helper functions ----
-function lerp(a, b, t) { return a + (b - a) * t; }
-function easeInOut(t) { return t * t * (3 - 2 * t); }
-
-function resetPose() {
-  spine.rotation.set(0, 0, 0);
-  chest.rotation.set(0, 0, 0);
-  lShoulder.rotation.set(0, 0, 0);
-  rShoulder.rotation.set(0, 0, 0);
-  lElbow.rotation.set(0, 0, 0);
-  rElbow.rotation.set(0, 0, 0);
-  lHip.rotation.set(0, 0, 0);
-  rHip.rotation.set(0, 0, 0);
-  lKnee.rotation.set(0, 0, 0);
-  rKnee.rotation.set(0, 0, 0);
-}
-
-function poseRun(cycle) {
-  // cycle: 0..1 — one full stride
-  const swing = Math.sin(cycle * Math.PI * 2);
-  const HIP_SW = 0.55;
-  const ARM_SW = 0.65;
-
-  lHip.rotation.x = swing * HIP_SW;
-  rHip.rotation.x = -swing * HIP_SW;
-  lKnee.rotation.x = Math.max(0, -swing) * 1.1;
-  rKnee.rotation.x = Math.max(0, swing) * 1.1;
-
-  // Arms swing opposite to legs
-  lShoulder.rotation.x = -swing * ARM_SW;
-  rShoulder.rotation.x = swing * ARM_SW;
-  lElbow.rotation.x = 0.6;
-  rElbow.rotation.x = 0.6;
-
-  // Slight forward lean
-  spine.rotation.x = 0.12;
-  spine.rotation.y = 0;
-  chest.rotation.set(0, 0, 0);
-  lShoulder.rotation.z = 0;
-  rShoulder.rotation.z = 0;
-}
-
-function poseJump(t) {
-  // 0–0.15: crouch   0.15–0.5: extend/rise   0.5–1: tuck/land
-  chest.rotation.set(0, 0, 0);
-  spine.rotation.set(0, 0, 0);
-  lShoulder.rotation.z = 0;
-  rShoulder.rotation.z = 0;
-
-  if (t < 0.15) {
-    const p = t / 0.15;
-    lKnee.rotation.x = p * 0.8;
-    rKnee.rotation.x = p * 0.8;
-    lHip.rotation.x  = p * 0.4;
-    rHip.rotation.x  = p * 0.4;
-    lShoulder.rotation.x = 0;
-    rShoulder.rotation.x = 0;
-    lElbow.rotation.x = 0.4;
-    rElbow.rotation.x = 0.4;
-  } else if (t < 0.5) {
-    const p = (t - 0.15) / 0.35;
-    lKnee.rotation.x = lerp(0.8, 0.0, p);
-    rKnee.rotation.x = lerp(0.8, 0.0, p);
-    lHip.rotation.x  = lerp(0.4, -0.2, p);
-    rHip.rotation.x  = lerp(0.4, -0.2, p);
-    lShoulder.rotation.x = -p * 0.8; // arms rise for momentum
-    rShoulder.rotation.x = -p * 0.8;
-    lElbow.rotation.x = p * 0.3;
-    rElbow.rotation.x = p * 0.3;
-  } else {
-    const p = (t - 0.5) / 0.5;
-    lHip.rotation.x  = lerp(-0.2, 0.3, p);
-    rHip.rotation.x  = lerp(-0.2, 0.3, p);
-    lKnee.rotation.x = p * 0.6;
-    rKnee.rotation.x = p * 0.6;
-    lShoulder.rotation.x = lerp(-0.8, 0.3, p);
-    rShoulder.rotation.x = lerp(-0.8, 0.3, p);
-    lElbow.rotation.x = 0.4;
-    rElbow.rotation.x = 0.4;
-  }
-}
-
-function poseThrow(t) {
-  // Legs: planted pitcher stance
-  lHip.rotation.x = 0.15;
-  rHip.rotation.x = -0.15;
-  lKnee.rotation.x = 0.1;
-  rKnee.rotation.x = 0.0;
-
-  // Left arm: extends forward for balance
-  lShoulder.rotation.x = -0.6 - t * 0.3;
-  lShoulder.rotation.z = 0.25;
-  lElbow.rotation.x = 0.2;
-
-  if (t < 0.3) {
-    // Wind-up: right arm cocks back and up, body twists
-    const p = easeInOut(t / 0.3);
-    spine.rotation.y  = p * 0.45;   // twist away (storing energy)
-    chest.rotation.y  = p * 0.2;
-    // Arm rises behind and over: shoulder rotation.x negative = arm swings back
-    rShoulder.rotation.x = -p * 2.1;
-    rShoulder.rotation.z = p * 0.35; // arm lifts slightly away from body
-    // Elbow bends: forearm comes up toward ear
-    rElbow.rotation.x = -p * 1.2;
-    spine.rotation.x = 0;
-
-  } else if (t < 0.62) {
-    // Delivery: arm whips forward, body unwinds
-    const p = easeInOut((t - 0.3) / 0.32);
-    spine.rotation.y  = lerp(0.45, -0.25, p);
-    chest.rotation.y  = lerp(0.2,  -0.12, p);
-    // Shoulder whips from full back to full forward
-    rShoulder.rotation.x = lerp(-2.1, 1.1, p);
-    rShoulder.rotation.z = lerp(0.35, -0.2, p);
-    // Elbow extends during delivery
-    rElbow.rotation.x = lerp(-1.2, 0.5, p);
-    spine.rotation.x = -0.05;
-
-  } else {
-    // Follow-through: arm relaxes to resting
-    const p = easeInOut((t - 0.62) / 0.38);
-    spine.rotation.y  = lerp(-0.25, -0.08, p);
-    chest.rotation.y  = lerp(-0.12, -0.04, p);
-    rShoulder.rotation.x = lerp(1.1, 0.4, p);
-    rShoulder.rotation.z = lerp(-0.2, 0.0, p);
-    rElbow.rotation.x = lerp(0.5, 0.25, p);
-    spine.rotation.x = -0.05;
-  }
-}
-
-// ---- Phase config ----
-const RUN_FRAMES   = 150;
-const JUMP_FRAMES  = 90;
-const THROW_FRAMES = 120;
-const TOTAL_FRAMES = RUN_FRAMES + JUMP_FRAMES + THROW_FRAMES;
-
+let model, mixer;
+let runAction, jumpAction, throwAction;
+let rightHand = null;
 let frameCount = 0;
-let phase = 'run';
-let camTargetX = -8;
+let posX = -10;
+let camTargetX = -10;
+let transJump = false, transThrow = false;
 
-humanRoot.position.set(-8, 0, 0);
-humanRoot.rotation.y = Math.PI / 2; // face right (+X direction)
+(async () => {
+  try {
+    console.log('Loading models...');
+    const [charGltf, runGltf, jumpGltf, throwGltf] = await Promise.all([
+      loadGLTF('/models/Thanh.glb'),
+      loadGLTF('/models/Sprint.glb'),
+      loadGLTF('/models/Standing_Jump.glb'),
+      loadGLTF('/models/Baseball_Pitching.glb'),
+    ]);
 
-window.isReady = true;
+    model = charGltf.scene;
+    model.traverse(node => {
+      if (node.isMesh) { node.castShadow = true; node.receiveShadow = true; }
+      if (node.name === 'RightHand') rightHand = node;
+    });
+    model.position.set(posX, 0, 0);
+    model.rotation.y = Math.PI / 2;
+    scene.add(model);
+
+    console.log('RightHand bone found:', rightHand ? 'yes' : 'no');
+
+    mixer = new THREE.AnimationMixer(model);
+
+    runAction   = mixer.clipAction(retargetClip(runGltf.animations[0]));
+    jumpAction  = mixer.clipAction(retargetClip(jumpGltf.animations[0]));
+    throwAction = mixer.clipAction(retargetClip(throwGltf.animations[0]));
+
+    runAction.setLoop(THREE.LoopRepeat);
+    jumpAction.setLoop(THREE.LoopOnce);
+    throwAction.setLoop(THREE.LoopOnce);
+    jumpAction.clampWhenFinished = true;
+    throwAction.clampWhenFinished = true;
+
+    runAction.play();
+
+    camera.position.set(posX - 1, 2.5, 7);
+    camera.lookAt(posX, 1.2, 0);
+    renderer.render(scene, camera);
+
+    window.isReady = true;
+    console.log('Ready');
+  } catch(e) {
+    console.error('Load error:', e.message);
+    window.loadError = e.message;
+  }
+})();
+
+camera.position.set(-11, 2.5, 7);
+camera.lookAt(-10, 1.2, 0);
 
 window.advanceFrame = function() {
-  const f = frameCount;
-  resetPose();
+  if (!mixer) return null;
 
-  if (f < RUN_FRAMES) {
-    phase = 'run';
-    const cycle = (f / 8) % 1;
-    poseRun(cycle);
-    humanRoot.position.x += 0.12;
-    humanRoot.rotation.y = Math.PI / 2;
-    humanRoot.position.y = 0;
+  const time = frameCount * DT;
+
+  if (time < RUN_DUR) {
+    // Running phase: move forward
+    posX += 0.13;
+    model.position.set(posX, 0, 0);
+    model.rotation.y = Math.PI / 2;
     ball.visible = false;
     ballThrown = false;
 
-  } else if (f < RUN_FRAMES + JUMP_FRAMES) {
-    phase = 'jump';
-    const jf = f - RUN_FRAMES;
-    const jumpT = jf / JUMP_FRAMES;
-    poseJump(jumpT);
-    humanRoot.position.y = Math.sin(jumpT * Math.PI) * 2.5;
-    humanRoot.position.x += 0.08;
-    humanRoot.rotation.y = Math.PI / 2;
+  } else if (time < RUN_DUR + JUMP_DUR) {
+    const jt = time - RUN_DUR;
+
+    if (!transJump) {
+      transJump = true;
+      runAction.fadeOut(0.3);
+      jumpAction.reset().fadeIn(0.3).play();
+    }
+
+    posX += 0.06;
+    const jumpHeight = Math.sin((jt / JUMP_DUR) * Math.PI) * 2.0;
+    model.position.set(posX, jumpHeight, 0);
+    model.rotation.y = Math.PI / 2;
 
   } else {
-    phase = 'throw';
-    humanRoot.position.y = 0;
+    const tt = time - RUN_DUR - JUMP_DUR;
 
-    const tf = f - RUN_FRAMES - JUMP_FRAMES;
-    const throwT = tf / THROW_FRAMES;
-
-    // Pitcher stance: face toward camera
-    humanRoot.rotation.y = Math.PI * 0.78;
-
-    poseThrow(throwT);
-
-    // Ball tracks the right hand until release
-    humanRoot.updateMatrixWorld(true);
-    const handPos = new THREE.Vector3();
-    rHand.getWorldPosition(handPos);
-
-    const RELEASE_T = 0.57;
-
-    if (!ballThrown && throwT < 0.001) {
+    if (!transThrow) {
+      transThrow = true;
+      model.position.set(posX, 0, 0);
+      jumpAction.fadeOut(0.3);
+      throwAction.reset().fadeIn(0.3).play();
       ball.visible = true;
     }
 
-    if (!ballThrown && throwT >= RELEASE_T) {
+    model.position.y = 0;
+    // Face toward camera: model's default +Z facing points at camera at z=9
+    model.rotation.y = 0;
+
+    // Ball tracks right hand until release, then follows gravity arc
+    model.updateMatrixWorld(true);
+    const RELEASE = THROW_DUR * 0.42;
+
+    if (!ballThrown && tt >= RELEASE) {
       ballThrown = true;
-      ball.position.copy(handPos);
-      ballVelX = 10;
-      ballVelY = 2.0;
-      ballVelZ = -2.5;
+      if (rightHand) {
+        rightHand.getWorldPosition(ball.position);
+      } else {
+        ball.position.set(model.position.x, 1.5, 0.3);
+      }
+      // Pitch toward camera (+Z) with slight arc
+      ballVX = 0.5; ballVY = 1.0; ballVZ = 14;
     }
 
     if (ballThrown) {
-      ball.position.x += ballVelX * FRAME_DELTA;
-      ball.position.y += ballVelY * FRAME_DELTA;
-      ball.position.z += ballVelZ * FRAME_DELTA;
-      ballVelY -= 9.8 * FRAME_DELTA;
-    } else {
-      ball.position.copy(handPos);
+      ball.position.x += ballVX * DT;
+      ball.position.y += ballVY * DT;
+      ball.position.z += ballVZ * DT;
+      ballVY -= 9.8 * DT;
+    } else if (ball.visible && rightHand) {
+      rightHand.getWorldPosition(ball.position);
     }
   }
 
-  // Smooth camera follow
-  const targetX = humanRoot.position.x;
-  camTargetX += (targetX - camTargetX) * 0.08;
-  camera.position.set(camTargetX - 1, 2.5, humanRoot.position.z + 7);
-  camera.lookAt(camTargetX, 1.2, humanRoot.position.z);
+  mixer.update(DT);
+
+  // Camera: side view during run/jump, front view during throw
+  camTargetX += (posX - camTargetX) * 0.07;
+  if (time < RUN_DUR + JUMP_DUR) {
+    camera.position.set(camTargetX - 2, 3.5, 8);
+    camera.lookAt(camTargetX, 1.5, 0);
+  } else {
+    // Front view: pitcher facing camera, ball pitches toward viewer
+    camera.position.set(posX, 2.5, 9);
+    camera.lookAt(posX, 1.2, 0);
+  }
 
   renderer.render(scene, camera);
   frameCount++;
 
-  return {
-    frameCount,
-    phase,
-    done: frameCount >= TOTAL_FRAMES,
-    totalFrames: TOTAL_FRAMES
-  };
+  return { frameCount, done: frameCount >= TOTAL_FRAMES, totalFrames: TOTAL_FRAMES,
+           phase: time < RUN_DUR ? 'run' : time < RUN_DUR + JUMP_DUR ? 'jump' : 'throw' };
 };
-
-camera.position.set(-9, 2.5, 7);
-camera.lookAt(-8, 1, 0);
-renderer.render(scene, camera);
 </script>
 </body>
 </html>
