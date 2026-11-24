@@ -25,12 +25,12 @@
     #phase-lbl { color: #ffcc44; font-weight: bold; }
     #time-lbl { color: #88ccff; }
     #info { position: absolute; bottom: 10px; left: 10px; background: rgba(0,0,0,0.6);
-            color: #aaa; font-size: 10px; padding: 6px 10px; border-radius: 5px; max-width: 400px; }
+            color: #aaa; font-size: 10px; padding: 6px 10px; border-radius: 5px; max-width: 500px; }
   </style>
 </head>
 <body>
 <div id="ui">
-  <h3>Human Motion Demo · Biomechanics</h3>
+  <h3>Volleyball Motion Demo · Biomechanics v5</h3>
   <div class="row">
     <button id="btn-play">⏸ Pause</button>
     <button id="btn-restart">↺ Restart</button>
@@ -61,8 +61,9 @@
   </div>
 </div>
 <div id="info">
-  Rig: Hips→Spine×3→Neck→Head | Hips→UpperLeg→Leg→Foot→Toe (×2) | Spine2→Shoulder→Arm→ForeArm→Hand (×2)<br>
-  Phases: Run(0–5s) COM advances, sprint MoCap loop · Jump(5–8.5s) parabolic arc, Hips-Y retained · Pitch(8.5–13.7s) full wind-up→delivery→follow-through
+  MoCap source: vblock volleyball footage (BRA-JPN 2022) · MediaPipe Pose Landmarker v1.2.3<br>
+  Jump: Standing_Jump.glb legs + physics arc (takeoff=1.5s, peak=1.9s, land=2.3s, h=1.0m)<br>
+  Spike: custom volleyball keyframes from MoCap joint angles — arm cocking → overhead strike → follow-through
 </div>
 
 <script type="importmap">
@@ -81,17 +82,22 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 const W = 1280, H = 720;
 const CAPTURE_FPS = 60;
 const DT_CAPTURE = 1 / CAPTURE_FPS;
+const D2R = Math.PI / 180;
 
-const RUN_DUR   = 5.0;
-const JUMP_DUR  = 3.5;   // matches Standing_Jump.glb clip duration exactly
-const THROW_DUR = 5.17;  // matches Baseball_Pitching.glb clip duration
-const TOTAL_DUR = RUN_DUR + JUMP_DUR + THROW_DUR;
+const RUN_DUR  = 5.0;
+const JUMP_DUR = 3.5;   // Standing_Jump.glb clip duration
+const SPIKE_DUR = 4.0;  // custom volleyball spike clip duration
+const TOTAL_DUR = RUN_DUR + JUMP_DUR + SPIKE_DUR;
+
+// Jump arc timing (within Standing_Jump.glb clip time)
+// MoCap analysis: crouch bottoms at ~1.5s, landing impact at ~2.1s
+const JUMP_TAKEOFF = 1.5;  // clip time (s) when feet leave ground
+const JUMP_LAND    = 2.3;  // clip time (s) when feet touch down
+const JUMP_PEAK_H  = 1.0;  // peak height (m) — volleyball elite ~0.8-1.0m
 
 const START_X       = -10;
 const RUN_SPEED     = 3.9;   // units/s during run
 const JUMP_FWD_SPD  = 1.5;   // units/s horizontal during jump
-const JUMP_HEIGHT   = 2.2;   // parabolic peak in world units
-const THROW_RELEASE = 0.60;  // fraction of THROW_DUR at ball release
 
 // ── Renderer ──────────────────────────────────────────────────────────────
 const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
@@ -123,25 +129,61 @@ sun.shadow.camera.left = -30; sun.shadow.camera.right = 30;
 sun.shadow.camera.top = 25; sun.shadow.camera.bottom = -25;
 scene.add(sun);
 
-// Ground
+// Ground (volleyball court — blue/gold colors)
 const ground = new THREE.Mesh(
   new THREE.PlaneGeometry(200, 200),
-  new THREE.MeshLambertMaterial({ color: 0x3a7d44 })
+  new THREE.MeshLambertMaterial({ color: 0x2244aa })  // court blue
 );
 ground.rotation.x = -Math.PI / 2;
 ground.receiveShadow = true;
 scene.add(ground);
 
-// Lane lines
-for (let i = -6; i <= 6; i += 3) {
-  const line = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.08, 80),
-    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.25 })
+// Court lines
+function courtLine(x1, z1, x2, z2, w = 0.05) {
+  const dx = x2 - x1, dz = z2 - z1;
+  const len = Math.sqrt(dx*dx + dz*dz);
+  const angle = Math.atan2(dz, dx);
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(len, w),
+    new THREE.MeshBasicMaterial({ color: 0xffffff })
   );
-  line.rotation.x = -Math.PI / 2;
-  line.position.set(i, 0.001, 0);
-  scene.add(line);
+  mesh.rotation.x = -Math.PI / 2;
+  mesh.rotation.z = -angle;
+  mesh.position.set((x1+x2)/2, 0.001, (z1+z2)/2);
+  scene.add(mesh);
 }
+// Sidelines and end lines
+courtLine(-9, -4.5, 9, -4.5); courtLine(-9, 4.5, 9, 4.5);
+courtLine(-9, -4.5, -9, 4.5); courtLine(9, -4.5, 9, 4.5);
+// Center line
+courtLine(-9, 0, 9, 0);
+// Attack lines (3m from center)
+courtLine(-9, -3, 9, -3, 0.03); courtLine(-9, 3, 9, 3, 0.03);
+
+// Volleyball net
+const netHeight = 2.43; // men's height (m)
+const netPole = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.025, 0.025, netHeight + 0.1, 8),
+  new THREE.MeshLambertMaterial({ color: 0x888888 })
+);
+[-5, 5].forEach(x => {
+  const pole = netPole.clone();
+  pole.position.set(x, netHeight / 2, 0);
+  scene.add(pole);
+});
+// Net mesh (wireframe-style)
+const netGeo = new THREE.PlaneGeometry(10, netHeight, 20, 10);
+const netMat = new THREE.MeshBasicMaterial({ color: 0xdddddd, wireframe: true, transparent: true, opacity: 0.6 });
+const netMesh = new THREE.Mesh(netGeo, netMat);
+netMesh.position.set(0, netHeight / 2, 0);
+scene.add(netMesh);
+// Top tape
+const tape = new THREE.Mesh(
+  new THREE.BoxGeometry(10, 0.05, 0.03),
+  new THREE.MeshLambertMaterial({ color: 0xffffff })
+);
+tape.position.set(0, netHeight, 0);
+scene.add(tape);
 
 // Clouds
 function makeCloud(x, y, z) {
@@ -155,10 +197,10 @@ function makeCloud(x, y, z) {
 }
 makeCloud(-15, 12, -20); makeCloud(5, 14, -25); makeCloud(20, 11, -18);
 
-// Baseball
+// Volleyball (larger, yellow/white panels)
 const ball = new THREE.Mesh(
-  new THREE.SphereGeometry(0.07, 16, 16),
-  new THREE.MeshLambertMaterial({ color: 0xffffff })
+  new THREE.SphereGeometry(0.105, 24, 24),  // regulation ~21cm diameter
+  new THREE.MeshLambertMaterial({ color: 0xffee44 })
 );
 ball.castShadow = true;
 ball.visible = false;
@@ -169,47 +211,267 @@ let currentTime = 0;
 let frameCount  = 0;
 let posX        = START_X;
 let transJump   = false;
-let transThrow  = false;
+let transSpike  = false;
 let ballReleased = false;
 let ballPos = new THREE.Vector3();
 let ballVel = new THREE.Vector3();
 
 let model, mixer, skeletonHelper;
-let runAction, jumpAction, throwAction;
+let runAction, jumpAction, spikeAction;
 let rightHand = null;
 let jointMarkers = [];
 
-// Interactive state
 let paused       = false;
 let speed        = 1.0;
 let cameraMode   = 'auto';
 let showSkeleton = false;
 let showJoints   = false;
 
+// ── Custom volleyball spike clip ──────────────────────────────────────────
+// Bone axes determined from Thanh.glb bind pose analysis and MoCap volleyball footage.
+// MoCap source: vblock/rally clips, MediaPipe Pose Landmarker 1.2.3
+// Key angles observed in footage (BRA-JPN 2022):
+//   Jump crouch: knee ~100°; Peak: knee ~125°; Spike contact: shoulder ~20-57°, elbow ~95-131°
+
+function eq(rx, ry, rz) {
+  // Convert Euler XYZ degrees to quaternion array [x,y,z,w]
+  const q = new THREE.Quaternion().setFromEuler(
+    new THREE.Euler(rx * D2R, ry * D2R, rz * D2R, 'XYZ')
+  );
+  return [q.x, q.y, q.z, q.w];
+}
+
+function makeVolleyballSpikeClip() {
+  const dur = SPIKE_DUR;
+  const tracks = [];
+
+  // Thanh.glb (ReadyPlayerMe) bind pose Euler angles:
+  //   RightArm:    [56.9, -7.5,  3.6]
+  //   RightForeArm:[-5.0, -3.9,-25.3]
+  //   RightHand:   [ 5.2, -4.5,  1.9]
+  //   LeftArm:     [56.9,  7.5, -3.6]  (mirror)
+  //   LeftForeArm: [-5.0,  3.9, 25.3]  (mirror)
+  //   RightUpLeg:  [ 1.1, -0.1,176.2]
+  //   RightLeg:    [-4.8,  0.0,  0.3]
+  //   LeftUpLeg:   [ 1.1,  0.1,-176.2] (mirror approx)
+  //   LeftLeg:     [-4.8,  0.0, -0.3]  (mirror)
+  //   Hips:        [ 1.9,  0.0,  0.0]
+  //   Spine:       [-7.9,  0.0,  0.0]
+  //   Spine1:      [-3.7,  0.0,  0.0]
+  //   Spine2:      [ 5.4,  0.0,  0.0]
+  //
+  // Volleyball spike arm motion (Z axis lifts arm in Mixamo/RPM convention):
+  //   Rest (hanging):  RightArm Z ≈ 3.6°
+  //   Arm raised up:   RightArm Z ≈ +90° to +140° (arm rises overhead)
+  //   Contact/strike:  RightArm Z ≈ -60° (arm whips down-forward past rest)
+  //   Follow-through:  RightArm Z ≈ -20°
+
+  // Phase timing (seconds):
+  //   0.0-0.4s: landing from jump, stance settle
+  //   0.4-0.8s: begin arm cocking — arm rises
+  //   0.8-1.2s: full wind-up — arm overhead, elbow bent
+  //   1.2-1.4s: STRIKE — arm whips down, elbow snaps
+  //   1.4-2.0s: follow-through, body descends
+  //   2.0-4.0s: landing absorption, recovery
+
+  // === RIGHT ARM (spike arm) ===
+  tracks.push(new THREE.QuaternionKeyframeTrack('RightArm.quaternion',
+    [0,   0.4,  0.7,  1.0,  1.1,  1.3,  1.6,  2.2,  dur],
+    [
+      ...eq(56.9, -7.5,   3.6),  // 0.0s: bind/landing
+      ...eq(56.9, -7.5,  10.0),  // 0.4s: slight lift begins
+      ...eq(50,   -7.5,  80.0),  // 0.7s: arm rising overhead
+      ...eq(45,   -7.5, 135.0),  // 1.0s: arm at overhead/cocked back
+      ...eq(40,   -7.5, 160.0),  // 1.1s: max wind-up — arm behind head
+      ...eq(50,   -7.5, -55.0),  // 1.3s: CONTACT — arm whips hard forward-down
+      ...eq(55,   -7.5, -15.0),  // 1.6s: follow-through, arm swinging down
+      ...eq(56.9, -7.5,   3.6),  // 2.2s: relaxing back to rest
+      ...eq(56.9, -7.5,   3.6),  // end
+    ]
+  ));
+
+  // === RIGHT FOREARM (elbow) ===
+  // Elbow bends (more negative Z = more bent). MoCap: elbow ~90-131° at wind-up
+  tracks.push(new THREE.QuaternionKeyframeTrack('RightForeArm.quaternion',
+    [0,   0.6,  0.9,  1.1,  1.3,  1.6,  2.2,  dur],
+    [
+      ...eq(-5, -3.9, -25),   // 0s: bind
+      ...eq(-5, -3.9, -60),   // 0.6s: elbow starts bending
+      ...eq(-5, -3.9,-110),   // 0.9s: elbow ~90° (arm cocked, hand behind ear)
+      ...eq(-5, -3.9,-120),   // 1.1s: max elbow bend (wind-up)
+      ...eq(-5, -3.9, -15),   // 1.3s: CONTACT — elbow snaps straight
+      ...eq(-5, -3.9, -55),   // 1.6s: follow-through slight bend
+      ...eq(-5, -3.9, -25),   // 2.2s: relaxing
+      ...eq(-5, -3.9, -25),   // end
+    ]
+  ));
+
+  // === RIGHT HAND (wrist snap at contact) ===
+  tracks.push(new THREE.QuaternionKeyframeTrack('RightHand.quaternion',
+    [0,   1.1,  1.3,  1.5,  dur],
+    [
+      ...eq( 5.2, -4.5,  1.9),  // 0s: bind
+      ...eq( 5.2, -4.5, -20),   // 1.1s: wrist cocked back
+      ...eq(20,   -4.5,  10),   // 1.3s: wrist snap at contact
+      ...eq( 5.2, -4.5,  1.9),  // 1.5s: relaxing
+      ...eq( 5.2, -4.5,  1.9),  // end
+    ]
+  ));
+
+  // === LEFT ARM (non-spike arm — raised for jump balance, then lowered) ===
+  tracks.push(new THREE.QuaternionKeyframeTrack('LeftArm.quaternion',
+    [0,   0.5,  0.9,  1.4,  2.0,  dur],
+    [
+      ...eq(56.9,  7.5,  -3.6),  // 0s: bind (from jump, arm was raised)
+      ...eq(45,    7.5, -60),    // 0.5s: left arm rises for balance during spike prep
+      ...eq(40,    7.5, -80),    // 0.9s: left arm extended forward (non-spike hand up)
+      ...eq(50,    7.5, -20),    // 1.4s: left arm comes down after contact
+      ...eq(56.9,  7.5,  -3.6),  // 2.0s: relaxed
+      ...eq(56.9,  7.5,  -3.6),  // end
+    ]
+  ));
+
+  // === LEFT FOREARM ===
+  tracks.push(new THREE.QuaternionKeyframeTrack('LeftForeArm.quaternion',
+    [0,   0.9,  1.4,  dur],
+    [
+      ...eq(-5,  3.9,  25),   // 0s: bind
+      ...eq(-5,  3.9,  70),   // 0.9s: elbow slightly bent (arm extended)
+      ...eq(-5,  3.9,  25),   // 1.4s: relaxing
+      ...eq(-5,  3.9,  25),   // end
+    ]
+  ));
+
+  // === SPINE1 (forward lean at strike, based on volleyball MoCap) ===
+  tracks.push(new THREE.QuaternionKeyframeTrack('Spine1.quaternion',
+    [0,   0.9,  1.3,  1.6,  2.5,  dur],
+    [
+      ...eq(-3.7, 0, 0),   // 0s: bind
+      ...eq(-3.7, 0, 0),   // 0.9s: upright (at peak of jump)
+      ...eq( 8,   0, 0),   // 1.3s: lean forward into strike
+      ...eq( 2,   0, 0),   // 1.6s: straightening in follow-through
+      ...eq(-3.7, 0, 0),   // 2.5s: recovered
+      ...eq(-3.7, 0, 0),   // end
+    ]
+  ));
+
+  // === SPINE2 (slight rotation into strike) ===
+  tracks.push(new THREE.QuaternionKeyframeTrack('Spine2.quaternion',
+    [0,   1.1,  1.3,  2.0,  dur],
+    [
+      ...eq(5.4, 0, 0),   // 0s: bind
+      ...eq(5.4, 0,-5),   // 1.1s: slight rotation toward spike side
+      ...eq(8,   0,-8),   // 1.3s: rotate into contact
+      ...eq(5.4, 0, 0),   // 2.0s: neutral
+      ...eq(5.4, 0, 0),   // end
+    ]
+  ));
+
+  // === LEGS (landing stance → standing) ===
+  // Right upper leg: bind [1.1, -0.1, 176.2]
+  tracks.push(new THREE.QuaternionKeyframeTrack('RightUpLeg.quaternion',
+    [0,   0.4,  0.8,  dur],
+    [
+      ...eq(10,  -0.1, 176.2),  // 0s: slight hip flex on landing
+      ...eq( 3,  -0.1, 176.2),  // 0.4s: straightening
+      ...eq( 1.1,-0.1, 176.2),  // 0.8s: bind pose (upright)
+      ...eq( 1.1,-0.1, 176.2),  // end
+    ]
+  ));
+
+  // Right lower leg (knee): bind [-4.8, 0, 0.3]
+  // Landing absorption: knee bends to ~-50° then straightens
+  tracks.push(new THREE.QuaternionKeyframeTrack('RightLeg.quaternion',
+    [0,   0.3,  0.6,  dur],
+    [
+      ...eq(-45, 0, 0.3),   // 0s: bent knee on landing (~135° angle)
+      ...eq(-20, 0, 0.3),   // 0.3s: straightening
+      ...eq(-8,  0, 0.3),   // 0.6s: near straight
+      ...eq(-8,  0, 0.3),   // end
+    ]
+  ));
+
+  // Left upper leg
+  tracks.push(new THREE.QuaternionKeyframeTrack('LeftUpLeg.quaternion',
+    [0,   0.4,  0.8,  dur],
+    [
+      ...eq(10,   0.1,-176.2),
+      ...eq( 3,   0.1,-176.2),
+      ...eq( 1.1, 0.1,-176.2),
+      ...eq( 1.1, 0.1,-176.2),
+    ]
+  ));
+
+  // Left lower leg
+  tracks.push(new THREE.QuaternionKeyframeTrack('LeftLeg.quaternion',
+    [0,   0.3,  0.6,  dur],
+    [
+      ...eq(-45, 0, -0.3),
+      ...eq(-20, 0, -0.3),
+      ...eq(-8,  0, -0.3),
+      ...eq(-8,  0, -0.3),
+    ]
+  ));
+
+  // Hips position: stable at standing height (jump already set model.position.y)
+  tracks.push(new THREE.VectorKeyframeTrack('Hips.position',
+    [0, dur],
+    [0, 1.019, 0.01, 0, 1.019, 0.01]
+  ));
+
+  // Hips rotation: slight forward tilt on landing
+  tracks.push(new THREE.QuaternionKeyframeTrack('Hips.quaternion',
+    [0,   0.3,  0.6,  dur],
+    [
+      ...eq( 8, 0, 0),   // 0s: slight forward lean from jump
+      ...eq( 3, 0, 0),   // 0.3s: straightening
+      ...eq( 1.9, 0, 0), // 0.6s: bind
+      ...eq( 1.9, 0, 0), // end
+    ]
+  ));
+
+  return new THREE.AnimationClip('volleyball_spike', dur, tracks);
+}
+
 // ── Retargeting ────────────────────────────────────────────────────────────
-// Mixamo animation GLBs use "mixamorig" prefix (GLTFLoader strips ':').
-// Thanh.glb (ReadyPlayerMe) uses bare names: Hips, RightArm, etc.
-// Also handle Hips.position: strip X/Z drift, optionally retain Y for jump.
-function retargetClip(clip, { keepHipsY = false } = {}) {
+// Mixamo animation GLBs use "mixamorig" prefix; Thanh.glb uses bare names.
+// For the jump clip: retain Hips.position (drives internal crouch animation)
+// but zero X/Z drift. The model.position.y handles jump height externally.
+function retargetJumpClip(clip) {
   const tracks = [];
   for (const track of clip.tracks) {
     const name = track.name.replace(/^mixamorig/, '');
-
     if (name.startsWith('Hips.position')) {
-      if (keepHipsY) {
-        // Retain only the Y component; zero X and Z to prevent root drift
-        const vals = new Float32Array(track.values.length);
-        for (let i = 0; i < vals.length; i += 3) {
-          vals[i]   = 0;
-          vals[i+1] = track.values[i+1];
-          vals[i+2] = 0;
-        }
-        tracks.push(new THREE.VectorKeyframeTrack(name, track.times, vals));
+      // Keep Y (drives crouch/absorption within skeleton), zero X/Z drift
+      const vals = new Float32Array(track.values.length);
+      for (let i = 0; i < vals.length; i += 3) {
+        vals[i]   = 0;
+        vals[i+1] = track.values[i+1];
+        vals[i+2] = 0;
       }
-      // If not keepHipsY, omit this track entirely (manual position control)
+      tracks.push(new THREE.VectorKeyframeTrack(name, track.times, vals));
       continue;
     }
+    tracks.push(new track.constructor(name, track.times, track.values, track.interpolation));
+  }
+  return new THREE.AnimationClip('volleyball_jump', clip.duration, tracks);
+}
 
+function retargetRunClip(clip) {
+  const tracks = [];
+  for (const track of clip.tracks) {
+    const name = track.name.replace(/^mixamorig/, '');
+    if (name.startsWith('Hips.position')) {
+      // Strip root drift for running; model.position handles X movement
+      const vals = new Float32Array(track.values.length);
+      for (let i = 0; i < vals.length; i += 3) {
+        vals[i]   = 0;
+        vals[i+1] = track.values[i+1];
+        vals[i+2] = 0;
+      }
+      tracks.push(new THREE.VectorKeyframeTrack(name, track.times, vals));
+      continue;
+    }
     tracks.push(new track.constructor(name, track.times, track.values, track.interpolation));
   }
   return new THREE.AnimationClip(clip.name, clip.duration, tracks);
@@ -224,11 +486,10 @@ function loadGLTF(url) {
 (async () => {
   try {
     console.log('Loading...');
-    const [charGltf, runGltf, jumpGltf, throwGltf] = await Promise.all([
+    const [charGltf, runGltf, jumpGltf] = await Promise.all([
       loadGLTF('/models/Thanh.glb'),
       loadGLTF('/models/Sprint.glb'),
       loadGLTF('/models/Standing_Jump.glb'),
-      loadGLTF('/models/Baseball_Pitching.glb'),
     ]);
 
     model = charGltf.scene;
@@ -242,12 +503,10 @@ function loadGLTF(url) {
 
     console.log('RightHand found:', rightHand ? 'yes' : 'no');
 
-    // Skeleton helper (initially hidden)
     skeletonHelper = new THREE.SkeletonHelper(model);
     skeletonHelper.visible = false;
     scene.add(skeletonHelper);
 
-    // Joint sphere markers at key bones
     const jointNames = ['Hips','Spine','Spine1','Spine2','Neck','Head',
       'LeftArm','LeftForeArm','LeftHand','RightArm','RightForeArm','RightHand',
       'LeftUpLeg','LeftLeg','LeftFoot','RightUpLeg','RightLeg','RightFoot'];
@@ -264,14 +523,13 @@ function loadGLTF(url) {
 
     mixer = new THREE.AnimationMixer(model);
 
-    // Jump clip retargeted with Hips.position.y retained so clip drives vertical lift
-    runAction   = mixer.clipAction(retargetClip(runGltf.animations[0]));
-    jumpAction  = mixer.clipAction(retargetClip(jumpGltf.animations[0], { keepHipsY: true }));
-    throwAction = mixer.clipAction(retargetClip(throwGltf.animations[0]));
+    runAction   = mixer.clipAction(retargetRunClip(runGltf.animations[0]));
+    jumpAction  = mixer.clipAction(retargetJumpClip(jumpGltf.animations[0]));
+    spikeAction = mixer.clipAction(makeVolleyballSpikeClip());
 
     runAction.setLoop(THREE.LoopRepeat);
     jumpAction.setLoop(THREE.LoopOnce);  jumpAction.clampWhenFinished = true;
-    throwAction.setLoop(THREE.LoopOnce); throwAction.clampWhenFinished = true;
+    spikeAction.setLoop(THREE.LoopOnce); spikeAction.clampWhenFinished = true;
 
     runAction.play();
 
@@ -284,6 +542,15 @@ function loadGLTF(url) {
   }
 })();
 
+// ── Jump arc (physics-based) ───────────────────────────────────────────────
+// clipT = time within the Standing_Jump.glb clip (0 to JUMP_DUR)
+// Returns model.position.y (world height of model root above ground)
+function jumpArcY(clipT) {
+  if (clipT < JUMP_TAKEOFF || clipT > JUMP_LAND) return 0;
+  const t = (clipT - JUMP_TAKEOFF) / (JUMP_LAND - JUMP_TAKEOFF); // 0 to 1
+  return JUMP_PEAK_H * Math.sin(t * Math.PI);
+}
+
 // ── Camera update ──────────────────────────────────────────────────────────
 let camSmoothedX = START_X;
 
@@ -292,12 +559,15 @@ function updateCamera() {
   const phase = getPhase(currentTime);
 
   if (cameraMode === 'auto') {
-    if (phase === 'throw') {
-      // Front view: pitcher facing camera
-      camera.position.set(posX, 2.5, 9);
-      camera.lookAt(posX, 1.2, 0);
+    if (phase === 'spike') {
+      camera.position.set(posX, 2.8, 9);
+      camera.lookAt(posX, 1.4, 0);
+    } else if (phase === 'jump') {
+      const jt = currentTime - RUN_DUR;
+      const h = jumpArcY(jt);
+      camera.position.set(camSmoothedX - 1, 3.5 + h * 0.4, 8);
+      camera.lookAt(camSmoothedX, 1.5 + h * 0.5, 0);
     } else {
-      // Side tracking view
       camera.position.set(camSmoothedX - 2, 3.5, 8);
       camera.lookAt(camSmoothedX, 1.5, 0);
     }
@@ -310,16 +580,13 @@ function updateCamera() {
   } else if (cameraMode === '3/4') {
     camera.position.set(posX + 5, 4, 7);
     camera.lookAt(posX, 1.2, 0);
-  } else if (cameraMode === 'top') {
-    camera.position.set(camSmoothedX, 12, 2);
-    camera.lookAt(camSmoothedX, 0, 0);
   }
 }
 
 function getPhase(t) {
   if (t < RUN_DUR) return 'run';
   if (t < RUN_DUR + JUMP_DUR) return 'jump';
-  return 'throw';
+  return 'spike';
 }
 
 // ── Core advance ───────────────────────────────────────────────────────────
@@ -339,7 +606,7 @@ function advanceState(dt) {
     ballReleased = false;
 
   } else if (phase === 'jump') {
-    const jt = currentTime - RUN_DUR;
+    const jt = currentTime - RUN_DUR;  // clip time within Standing_Jump
 
     if (!transJump) {
       transJump = true;
@@ -348,44 +615,48 @@ function advanceState(dt) {
     }
 
     posX = START_X + RUN_DUR * RUN_SPEED + jt * JUMP_FWD_SPD;
-    // Model root stays grounded; Hips.position.y from clip drives vertical lift
-    model.position.set(posX, 0, 0);
+    const jumpY = jumpArcY(jt);
+    model.position.set(posX, jumpY, 0);
     model.rotation.y = Math.PI / 2;
     ball.visible = false;
 
   } else {
+    // Spike phase
     const tt = currentTime - RUN_DUR - JUMP_DUR;
 
-    if (!transThrow) {
-      transThrow = true;
+    if (!transSpike) {
+      transSpike = true;
       model.position.set(posX, 0, 0);
-      model.rotation.y = 0; // face +Z (toward camera)
-      jumpAction.fadeOut(0.3);
-      throwAction.reset().fadeIn(0.3).play();
+      model.rotation.y = 0;  // face toward net (+Z, toward camera)
+      jumpAction.fadeOut(0.2);
+      spikeAction.reset().fadeIn(0.2).play();
       ball.visible = true;
     }
 
     model.position.y = 0;
 
-    const RELEASE_T = THROW_DUR * THROW_RELEASE;
+    // Ball follows RightHand until spike contact (at ~1.1-1.3s into spike phase)
+    // MoCap: contact happens at ~1.3s (when arm whips to strike position)
+    const CONTACT_T = 1.3;
     model.updateMatrixWorld(true);
 
-    if (!ballReleased && tt >= RELEASE_T) {
+    if (!ballReleased && tt >= CONTACT_T) {
       ballReleased = true;
       if (rightHand) {
         rightHand.getWorldPosition(ballPos);
       } else {
-        ballPos.set(posX, 1.5, 0.3);
+        ballPos.set(posX, 2.5, 0.5);
       }
-      // Release velocity: toward camera (+Z) with slight arc
-      ballVel.set(0.3, 2.5, 18);
-      ball.position.copy(ballPos);
+      // Volleyball spike: ball hit DOWN and forward (into opponent's court)
+      ballVel.set(0.5, 3.0, 16);  // slight upward arc before gravity brings it down
     }
 
     if (ballReleased) {
       ballVel.y -= 9.8 * dt;
       ballPos.addScaledVector(ballVel, dt);
       ball.position.copy(ballPos);
+      // Add spin rotation to ball
+      ball.rotation.x += dt * 8;
     } else if (ball.visible && rightHand) {
       rightHand.getWorldPosition(ball.position);
     }
@@ -405,7 +676,7 @@ function resetAll() {
   frameCount   = 0;
   posX         = START_X;
   transJump    = false;
-  transThrow   = false;
+  transSpike   = false;
   ballReleased = false;
   camSmoothedX = START_X;
   ball.visible = false;
@@ -417,7 +688,7 @@ function resetAll() {
     mixer.stopAllAction();
     runAction.reset();
     jumpAction.reset();
-    throwAction.reset();
+    spikeAction.reset();
     runAction.play();
   }
 
@@ -427,7 +698,6 @@ function resetAll() {
   }
 }
 
-// Expose reset for capture script
 window.prepareCapture = function () {
   window.captureMode = true;
   resetAll();
@@ -528,13 +798,11 @@ document.getElementById('btn-joints').addEventListener('click', () => {
   jointMarkers.forEach(m => { m.visible = showJoints; });
 });
 
-// Scrubber: seek by restarting and fast-forwarding
 document.getElementById('scrubber').addEventListener('input', e => {
   const targetPct = parseFloat(e.target.value);
   const targetTime = (targetPct / 100) * TOTAL_DUR;
   if (!window.isReady) return;
   resetAll();
-  // Fast-forward in large steps
   const SEEK_DT = 1 / 15;
   while (currentTime < targetTime - SEEK_DT) advanceState(SEEK_DT);
   if (currentTime < targetTime) advanceState(targetTime - currentTime);
