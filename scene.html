@@ -2,13 +2,69 @@
 <html>
 <head>
   <meta charset="utf-8">
+  <title>Human Motion Demo</title>
   <style>
-    * { margin: 0; padding: 0; }
-    body { overflow: hidden; background: #87CEEB; }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { overflow: hidden; background: #87CEEB; font-family: monospace; }
     canvas { display: block; }
+    #ui {
+      position: absolute; top: 10px; left: 10px;
+      background: rgba(0,0,0,0.78); color: #fff; padding: 10px 14px;
+      border-radius: 8px; min-width: 250px; font-size: 12px; user-select: none;
+    }
+    #ui h3 { font-size: 10px; color: #888; margin-bottom: 8px; letter-spacing: 1px; text-transform: uppercase; }
+    .row { display: flex; align-items: center; gap: 4px; margin: 5px 0; flex-wrap: wrap; }
+    .lbl { color: #aaa; min-width: 55px; }
+    button {
+      padding: 3px 8px; cursor: pointer; font-size: 11px; font-family: monospace;
+      background: #2a2a3a; color: #ccc; border: 1px solid #444; border-radius: 3px;
+    }
+    button:hover { background: #3a3a4a; }
+    button.on { background: #1155aa; border-color: #3377cc; color: #fff; }
+    #scrubber { width: 100%; accent-color: #3377cc; cursor: pointer; }
+    #phase-lbl { color: #ffcc44; font-weight: bold; }
+    #time-lbl { color: #88ccff; }
+    #info { position: absolute; bottom: 10px; left: 10px; background: rgba(0,0,0,0.6);
+            color: #aaa; font-size: 10px; padding: 6px 10px; border-radius: 5px; max-width: 400px; }
   </style>
 </head>
 <body>
+<div id="ui">
+  <h3>Human Motion Demo · Biomechanics</h3>
+  <div class="row">
+    <button id="btn-play">⏸ Pause</button>
+    <button id="btn-restart">↺ Restart</button>
+    <span id="time-lbl" style="margin-left:6px">0.0s</span>
+    <span style="color:#555"> / </span>
+    <span id="phase-lbl">loading</span>
+  </div>
+  <div class="row" style="display:block; margin:6px 0">
+    <input id="scrubber" type="range" min="0" max="100" value="0" step="0.1">
+  </div>
+  <div class="row">
+    <span class="lbl">Speed</span>
+    <button id="spd-half">½×</button>
+    <button id="spd-1" class="on">1×</button>
+    <button id="spd-2">2×</button>
+  </div>
+  <div class="row">
+    <span class="lbl">Camera</span>
+    <button id="cam-auto" class="on">Auto</button>
+    <button id="cam-side">Side</button>
+    <button id="cam-front">Front</button>
+    <button id="cam-34">3/4</button>
+  </div>
+  <div class="row">
+    <span class="lbl">Overlay</span>
+    <button id="btn-skel">Skeleton</button>
+    <button id="btn-joints">Joints</button>
+  </div>
+</div>
+<div id="info">
+  Rig: Hips→Spine×3→Neck→Head | Hips→UpperLeg→Leg→Foot→Toe (×2) | Spine2→Shoulder→Arm→ForeArm→Hand (×2)<br>
+  Phases: Run(0–5s) COM advances, sprint MoCap loop · Jump(5–8.5s) parabolic arc, Hips-Y retained · Pitch(8.5–13.7s) full wind-up→delivery→follow-through
+</div>
+
 <script type="importmap">
 {
   "imports": {
@@ -21,23 +77,40 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
+// ── Constants ──────────────────────────────────────────────────────────────
 const W = 1280, H = 720;
-const FPS = 30;
-const DT = 1 / FPS;
+const CAPTURE_FPS = 60;
+const DT_CAPTURE = 1 / CAPTURE_FPS;
 
+const RUN_DUR   = 5.0;
+const JUMP_DUR  = 3.5;   // matches Standing_Jump.glb clip duration exactly
+const THROW_DUR = 5.17;  // matches Baseball_Pitching.glb clip duration
+const TOTAL_DUR = RUN_DUR + JUMP_DUR + THROW_DUR;
+
+const START_X       = -10;
+const RUN_SPEED     = 3.9;   // units/s during run
+const JUMP_FWD_SPD  = 1.5;   // units/s horizontal during jump
+const JUMP_HEIGHT   = 2.2;   // parabolic peak in world units
+const THROW_RELEASE = 0.60;  // fraction of THROW_DUR at ball release
+
+// ── Renderer ──────────────────────────────────────────────────────────────
 const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
 renderer.setSize(W, H);
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.type = THREE.PCFShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 document.body.appendChild(renderer.domElement);
 
+// ── Scene ──────────────────────────────────────────────────────────────────
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x87CEEB);
-scene.fog = new THREE.Fog(0x87CEEB, 40, 90);
+scene.fog = new THREE.Fog(0x87CEEB, 50, 100);
 
 const camera = new THREE.PerspectiveCamera(45, W / H, 0.1, 500);
+camera.position.set(START_X - 2, 3.5, 8);
+camera.lookAt(START_X, 1.5, 0);
 
+// Lighting
 const hemi = new THREE.HemisphereLight(0xffeeff, 0x448844, 1.0);
 scene.add(hemi);
 const sun = new THREE.DirectionalLight(0xffffff, 1.5);
@@ -46,12 +119,11 @@ sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 sun.shadow.camera.near = 0.5;
 sun.shadow.camera.far = 100;
-sun.shadow.camera.left = -25;
-sun.shadow.camera.right = 25;
-sun.shadow.camera.top = 25;
-sun.shadow.camera.bottom = -25;
+sun.shadow.camera.left = -30; sun.shadow.camera.right = 30;
+sun.shadow.camera.top = 25; sun.shadow.camera.bottom = -25;
 scene.add(sun);
 
+// Ground
 const ground = new THREE.Mesh(
   new THREE.PlaneGeometry(200, 200),
   new THREE.MeshLambertMaterial({ color: 0x3a7d44 })
@@ -60,29 +132,28 @@ ground.rotation.x = -Math.PI / 2;
 ground.receiveShadow = true;
 scene.add(ground);
 
-// White lane lines
+// Lane lines
 for (let i = -6; i <= 6; i += 3) {
   const line = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.08, 60),
-    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.3 })
+    new THREE.PlaneGeometry(0.08, 80),
+    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.25 })
   );
   line.rotation.x = -Math.PI / 2;
   line.position.set(i, 0.001, 0);
   scene.add(line);
 }
 
+// Clouds
 function makeCloud(x, y, z) {
-  const group = new THREE.Group();
+  const g = new THREE.Group();
   const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.9 });
   [[0,0,0,1.5],[-1.2,0,0,1],[1.2,0,0,1],[0,0.6,0,1.1]].forEach(([cx,cy,cz,r]) => {
     const m = new THREE.Mesh(new THREE.SphereGeometry(r, 10, 8), mat);
-    m.position.set(cx,cy,cz);
-    group.add(m);
+    m.position.set(cx,cy,cz); g.add(m);
   });
-  group.position.set(x,y,z);
-  scene.add(group);
+  g.position.set(x,y,z); scene.add(g);
 }
-makeCloud(-15,12,-20); makeCloud(5,14,-25); makeCloud(20,11,-18);
+makeCloud(-15, 12, -20); makeCloud(5, 14, -25); makeCloud(20, 11, -18);
 
 // Baseball
 const ball = new THREE.Mesh(
@@ -92,48 +163,67 @@ const ball = new THREE.Mesh(
 ball.castShadow = true;
 ball.visible = false;
 scene.add(ball);
-let ballThrown = false;
-let ballVX = 0, ballVY = 0, ballVZ = 0;
 
-// === Mixamo animation retargeting ===
-// Thanh.glb uses bare bone names (Hips, Spine, RightHand, etc.)
-// Mixamo animation GLBs use "mixamorig:" prefix
-// Strip the prefix so tracks match the character's skeleton
-function retargetClip(clip) {
-  // Three.js GLTFLoader strips ':' from node names, so "mixamorig:Hips" → "mixamorigHips"
-  // Strip the "mixamorig" prefix so tracks match the character's bare bone names (Hips, Spine, etc.)
-  const tracks = clip.tracks.map(track => {
+// ── State ──────────────────────────────────────────────────────────────────
+let currentTime = 0;
+let frameCount  = 0;
+let posX        = START_X;
+let transJump   = false;
+let transThrow  = false;
+let ballReleased = false;
+let ballPos = new THREE.Vector3();
+let ballVel = new THREE.Vector3();
+
+let model, mixer, skeletonHelper;
+let runAction, jumpAction, throwAction;
+let rightHand = null;
+let jointMarkers = [];
+
+// Interactive state
+let paused       = false;
+let speed        = 1.0;
+let cameraMode   = 'auto';
+let showSkeleton = false;
+let showJoints   = false;
+
+// ── Retargeting ────────────────────────────────────────────────────────────
+// Mixamo animation GLBs use "mixamorig" prefix (GLTFLoader strips ':').
+// Thanh.glb (ReadyPlayerMe) uses bare names: Hips, RightArm, etc.
+// Also handle Hips.position: strip X/Z drift, optionally retain Y for jump.
+function retargetClip(clip, { keepHipsY = false } = {}) {
+  const tracks = [];
+  for (const track of clip.tracks) {
     const name = track.name.replace(/^mixamorig/, '');
-    return new track.constructor(name, track.times, track.values, track.interpolation);
-  }).filter(track => {
-    // Remove root bone position to prevent double-movement (we control posX manually)
-    return !track.name.startsWith('Hips.position');
-  });
+
+    if (name.startsWith('Hips.position')) {
+      if (keepHipsY) {
+        // Retain only the Y component; zero X and Z to prevent root drift
+        const vals = new Float32Array(track.values.length);
+        for (let i = 0; i < vals.length; i += 3) {
+          vals[i]   = 0;
+          vals[i+1] = track.values[i+1];
+          vals[i+2] = 0;
+        }
+        tracks.push(new THREE.VectorKeyframeTrack(name, track.times, vals));
+      }
+      // If not keepHipsY, omit this track entirely (manual position control)
+      continue;
+    }
+
+    tracks.push(new track.constructor(name, track.times, track.values, track.interpolation));
+  }
   return new THREE.AnimationClip(clip.name, clip.duration, tracks);
 }
 
+// ── Load ───────────────────────────────────────────────────────────────────
 const loader = new GLTFLoader();
 function loadGLTF(url) {
-  return new Promise((resolve, reject) => loader.load(url, resolve, undefined, reject));
+  return new Promise((res, rej) => loader.load(url, res, undefined, rej));
 }
-
-const RUN_DUR   = 5.0;
-const JUMP_DUR  = 2.5;
-const THROW_DUR = 5.0;
-const TOTAL_DUR = RUN_DUR + JUMP_DUR + THROW_DUR;
-const TOTAL_FRAMES = Math.ceil(TOTAL_DUR * FPS);
-
-let model, mixer;
-let runAction, jumpAction, throwAction;
-let rightHand = null;
-let frameCount = 0;
-let posX = -10;
-let camTargetX = -10;
-let transJump = false, transThrow = false;
 
 (async () => {
   try {
-    console.log('Loading models...');
+    console.log('Loading...');
     const [charGltf, runGltf, jumpGltf, throwGltf] = await Promise.all([
       loadGLTF('/models/Thanh.glb'),
       loadGLTF('/models/Sprint.glb'),
@@ -150,52 +240,106 @@ let transJump = false, transThrow = false;
     model.rotation.y = Math.PI / 2;
     scene.add(model);
 
-    console.log('RightHand bone found:', rightHand ? 'yes' : 'no');
+    console.log('RightHand found:', rightHand ? 'yes' : 'no');
+
+    // Skeleton helper (initially hidden)
+    skeletonHelper = new THREE.SkeletonHelper(model);
+    skeletonHelper.visible = false;
+    scene.add(skeletonHelper);
+
+    // Joint sphere markers at key bones
+    const jointNames = ['Hips','Spine','Spine1','Spine2','Neck','Head',
+      'LeftArm','LeftForeArm','LeftHand','RightArm','RightForeArm','RightHand',
+      'LeftUpLeg','LeftLeg','LeftFoot','RightUpLeg','RightLeg','RightFoot'];
+    const jointMat = new THREE.MeshBasicMaterial({ color: 0xff4400 });
+    const jointGeo = new THREE.SphereGeometry(0.04, 6, 6);
+    model.traverse(node => {
+      if (jointNames.includes(node.name)) {
+        const m = new THREE.Mesh(jointGeo, jointMat);
+        m.visible = false;
+        node.add(m);
+        jointMarkers.push(m);
+      }
+    });
 
     mixer = new THREE.AnimationMixer(model);
 
+    // Jump clip retargeted with Hips.position.y retained so clip drives vertical lift
     runAction   = mixer.clipAction(retargetClip(runGltf.animations[0]));
-    jumpAction  = mixer.clipAction(retargetClip(jumpGltf.animations[0]));
+    jumpAction  = mixer.clipAction(retargetClip(jumpGltf.animations[0], { keepHipsY: true }));
     throwAction = mixer.clipAction(retargetClip(throwGltf.animations[0]));
 
     runAction.setLoop(THREE.LoopRepeat);
-    jumpAction.setLoop(THREE.LoopOnce);
-    throwAction.setLoop(THREE.LoopOnce);
-    jumpAction.clampWhenFinished = true;
-    throwAction.clampWhenFinished = true;
+    jumpAction.setLoop(THREE.LoopOnce);  jumpAction.clampWhenFinished = true;
+    throwAction.setLoop(THREE.LoopOnce); throwAction.clampWhenFinished = true;
 
     runAction.play();
 
-    camera.position.set(posX - 1, 2.5, 7);
-    camera.lookAt(posX, 1.2, 0);
     renderer.render(scene, camera);
-
     window.isReady = true;
-    console.log('Ready');
-  } catch(e) {
-    console.error('Load error:', e.message);
+    console.log('Ready. TOTAL_DUR:', TOTAL_DUR.toFixed(2) + 's');
+  } catch (e) {
+    console.error('Load error:', e.message, e.stack);
     window.loadError = e.message;
   }
 })();
 
-camera.position.set(-11, 2.5, 7);
-camera.lookAt(-10, 1.2, 0);
+// ── Camera update ──────────────────────────────────────────────────────────
+let camSmoothedX = START_X;
 
-window.advanceFrame = function() {
-  if (!mixer) return null;
+function updateCamera() {
+  camSmoothedX += (posX - camSmoothedX) * 0.08;
+  const phase = getPhase(currentTime);
 
-  const time = frameCount * DT;
+  if (cameraMode === 'auto') {
+    if (phase === 'throw') {
+      // Front view: pitcher facing camera
+      camera.position.set(posX, 2.5, 9);
+      camera.lookAt(posX, 1.2, 0);
+    } else {
+      // Side tracking view
+      camera.position.set(camSmoothedX - 2, 3.5, 8);
+      camera.lookAt(camSmoothedX, 1.5, 0);
+    }
+  } else if (cameraMode === 'side') {
+    camera.position.set(camSmoothedX - 2, 3.5, 8);
+    camera.lookAt(camSmoothedX, 1.5, 0);
+  } else if (cameraMode === 'front') {
+    camera.position.set(posX, 2.5, 9);
+    camera.lookAt(posX, 1.2, 0);
+  } else if (cameraMode === '3/4') {
+    camera.position.set(posX + 5, 4, 7);
+    camera.lookAt(posX, 1.2, 0);
+  } else if (cameraMode === 'top') {
+    camera.position.set(camSmoothedX, 12, 2);
+    camera.lookAt(camSmoothedX, 0, 0);
+  }
+}
 
-  if (time < RUN_DUR) {
-    // Running phase: move forward
-    posX += 0.13;
+function getPhase(t) {
+  if (t < RUN_DUR) return 'run';
+  if (t < RUN_DUR + JUMP_DUR) return 'jump';
+  return 'throw';
+}
+
+// ── Core advance ───────────────────────────────────────────────────────────
+function advanceState(dt) {
+  if (!mixer) return;
+
+  currentTime += dt;
+  if (currentTime > TOTAL_DUR) currentTime = TOTAL_DUR;
+
+  const phase = getPhase(currentTime);
+
+  if (phase === 'run') {
+    posX = START_X + currentTime * RUN_SPEED;
     model.position.set(posX, 0, 0);
     model.rotation.y = Math.PI / 2;
     ball.visible = false;
-    ballThrown = false;
+    ballReleased = false;
 
-  } else if (time < RUN_DUR + JUMP_DUR) {
-    const jt = time - RUN_DUR;
+  } else if (phase === 'jump') {
+    const jt = currentTime - RUN_DUR;
 
     if (!transJump) {
       transJump = true;
@@ -203,70 +347,199 @@ window.advanceFrame = function() {
       jumpAction.reset().fadeIn(0.3).play();
     }
 
-    posX += 0.06;
-    const jumpHeight = Math.sin((jt / JUMP_DUR) * Math.PI) * 2.0;
-    model.position.set(posX, jumpHeight, 0);
+    posX = START_X + RUN_DUR * RUN_SPEED + jt * JUMP_FWD_SPD;
+    // Model root stays grounded; Hips.position.y from clip drives vertical lift
+    model.position.set(posX, 0, 0);
     model.rotation.y = Math.PI / 2;
+    ball.visible = false;
 
   } else {
-    const tt = time - RUN_DUR - JUMP_DUR;
+    const tt = currentTime - RUN_DUR - JUMP_DUR;
 
     if (!transThrow) {
       transThrow = true;
       model.position.set(posX, 0, 0);
+      model.rotation.y = 0; // face +Z (toward camera)
       jumpAction.fadeOut(0.3);
       throwAction.reset().fadeIn(0.3).play();
       ball.visible = true;
     }
 
     model.position.y = 0;
-    // Face toward camera: model's default +Z facing points at camera at z=9
-    model.rotation.y = 0;
 
-    // Ball tracks right hand until release, then follows gravity arc
+    const RELEASE_T = THROW_DUR * THROW_RELEASE;
     model.updateMatrixWorld(true);
-    const RELEASE = THROW_DUR * 0.42;
 
-    if (!ballThrown && tt >= RELEASE) {
-      ballThrown = true;
+    if (!ballReleased && tt >= RELEASE_T) {
+      ballReleased = true;
       if (rightHand) {
-        rightHand.getWorldPosition(ball.position);
+        rightHand.getWorldPosition(ballPos);
       } else {
-        ball.position.set(model.position.x, 1.5, 0.3);
+        ballPos.set(posX, 1.5, 0.3);
       }
-      // Pitch toward camera (+Z) with slight arc
-      ballVX = 0.5; ballVY = 1.0; ballVZ = 14;
+      // Release velocity: toward camera (+Z) with slight arc
+      ballVel.set(0.3, 2.5, 18);
+      ball.position.copy(ballPos);
     }
 
-    if (ballThrown) {
-      ball.position.x += ballVX * DT;
-      ball.position.y += ballVY * DT;
-      ball.position.z += ballVZ * DT;
-      ballVY -= 9.8 * DT;
+    if (ballReleased) {
+      ballVel.y -= 9.8 * dt;
+      ballPos.addScaledVector(ballVel, dt);
+      ball.position.copy(ballPos);
     } else if (ball.visible && rightHand) {
       rightHand.getWorldPosition(ball.position);
     }
   }
 
-  mixer.update(DT);
+  mixer.update(dt);
 
-  // Camera: side view during run/jump, front view during throw
-  camTargetX += (posX - camTargetX) * 0.07;
-  if (time < RUN_DUR + JUMP_DUR) {
-    camera.position.set(camTargetX - 2, 3.5, 8);
-    camera.lookAt(camTargetX, 1.5, 0);
-  } else {
-    // Front view: pitcher facing camera, ball pitches toward viewer
-    camera.position.set(posX, 2.5, 9);
-    camera.lookAt(posX, 1.2, 0);
+  if (skeletonHelper) skeletonHelper.visible = showSkeleton;
+  jointMarkers.forEach(m => { m.visible = showJoints; });
+
+  updateCamera();
+}
+
+// ── Reset ──────────────────────────────────────────────────────────────────
+function resetAll() {
+  currentTime  = 0;
+  frameCount   = 0;
+  posX         = START_X;
+  transJump    = false;
+  transThrow   = false;
+  ballReleased = false;
+  camSmoothedX = START_X;
+  ball.visible = false;
+  ball.position.set(0, 0, 0);
+  ballVel.set(0, 0, 0);
+  ballPos.set(0, 0, 0);
+
+  if (mixer) {
+    mixer.stopAllAction();
+    runAction.reset();
+    jumpAction.reset();
+    throwAction.reset();
+    runAction.play();
   }
 
+  if (model) {
+    model.position.set(posX, 0, 0);
+    model.rotation.y = Math.PI / 2;
+  }
+}
+
+// Expose reset for capture script
+window.prepareCapture = function () {
+  window.captureMode = true;
+  resetAll();
+};
+
+// ── Headless capture API ───────────────────────────────────────────────────
+const TOTAL_FRAMES = Math.ceil(TOTAL_DUR * CAPTURE_FPS);
+
+window.advanceFrame = function () {
+  if (!mixer) return null;
+
+  advanceState(DT_CAPTURE);
   renderer.render(scene, camera);
   frameCount++;
 
-  return { frameCount, done: frameCount >= TOTAL_FRAMES, totalFrames: TOTAL_FRAMES,
-           phase: time < RUN_DUR ? 'run' : time < RUN_DUR + JUMP_DUR ? 'jump' : 'throw' };
+  const pct = (currentTime / TOTAL_DUR) * 100;
+  if (document.getElementById('scrubber')) {
+    document.getElementById('scrubber').value = pct.toFixed(1);
+  }
+
+  return {
+    frameCount,
+    done: frameCount >= TOTAL_FRAMES,
+    totalFrames: TOTAL_FRAMES,
+    phase: getPhase(currentTime),
+    time: currentTime.toFixed(2),
+  };
 };
+
+// ── Interactive loop ───────────────────────────────────────────────────────
+let lastRAFTime = 0;
+
+function animate(ts) {
+  requestAnimationFrame(animate);
+  if (!window.isReady || paused || window.captureMode) {
+    lastRAFTime = ts;
+    return;
+  }
+  const dt = Math.min((ts - lastRAFTime) / 1000, 0.1) * speed;
+  lastRAFTime = ts;
+  if (dt <= 0) return;
+
+  advanceState(dt);
+  renderer.render(scene, camera);
+  updateUI();
+}
+requestAnimationFrame(t => { lastRAFTime = t; requestAnimationFrame(animate); });
+
+function updateUI() {
+  const tEl = document.getElementById('time-lbl');
+  const pEl = document.getElementById('phase-lbl');
+  const sc  = document.getElementById('scrubber');
+  if (tEl) tEl.textContent = currentTime.toFixed(1) + 's';
+  if (pEl) pEl.textContent = getPhase(currentTime);
+  if (sc && !sc.matches(':active')) sc.value = ((currentTime / TOTAL_DUR) * 100).toFixed(1);
+}
+
+// ── UI controls ────────────────────────────────────────────────────────────
+document.getElementById('btn-play').addEventListener('click', () => {
+  paused = !paused;
+  document.getElementById('btn-play').textContent = paused ? '▶ Play' : '⏸ Pause';
+});
+
+document.getElementById('btn-restart').addEventListener('click', () => {
+  resetAll();
+  paused = false;
+  document.getElementById('btn-play').textContent = '⏸ Pause';
+});
+
+function setSpeed(s, btnId) {
+  speed = s;
+  ['spd-half','spd-1','spd-2'].forEach(id => document.getElementById(id).classList.remove('on'));
+  document.getElementById(btnId).classList.add('on');
+}
+document.getElementById('spd-half').addEventListener('click', () => setSpeed(0.5, 'spd-half'));
+document.getElementById('spd-1').addEventListener('click',    () => setSpeed(1.0, 'spd-1'));
+document.getElementById('spd-2').addEventListener('click',    () => setSpeed(2.0, 'spd-2'));
+
+function setCam(mode, btnId) {
+  cameraMode = mode;
+  ['cam-auto','cam-side','cam-front','cam-34'].forEach(id => document.getElementById(id).classList.remove('on'));
+  document.getElementById(btnId).classList.add('on');
+}
+document.getElementById('cam-auto').addEventListener('click',  () => setCam('auto',  'cam-auto'));
+document.getElementById('cam-side').addEventListener('click',  () => setCam('side',  'cam-side'));
+document.getElementById('cam-front').addEventListener('click', () => setCam('front', 'cam-front'));
+document.getElementById('cam-34').addEventListener('click',    () => setCam('3/4',   'cam-34'));
+
+document.getElementById('btn-skel').addEventListener('click', () => {
+  showSkeleton = !showSkeleton;
+  document.getElementById('btn-skel').classList.toggle('on', showSkeleton);
+  if (skeletonHelper) skeletonHelper.visible = showSkeleton;
+});
+
+document.getElementById('btn-joints').addEventListener('click', () => {
+  showJoints = !showJoints;
+  document.getElementById('btn-joints').classList.toggle('on', showJoints);
+  jointMarkers.forEach(m => { m.visible = showJoints; });
+});
+
+// Scrubber: seek by restarting and fast-forwarding
+document.getElementById('scrubber').addEventListener('input', e => {
+  const targetPct = parseFloat(e.target.value);
+  const targetTime = (targetPct / 100) * TOTAL_DUR;
+  if (!window.isReady) return;
+  resetAll();
+  // Fast-forward in large steps
+  const SEEK_DT = 1 / 15;
+  while (currentTime < targetTime - SEEK_DT) advanceState(SEEK_DT);
+  if (currentTime < targetTime) advanceState(targetTime - currentTime);
+  renderer.render(scene, camera);
+});
 </script>
 </body>
 </html>

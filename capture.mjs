@@ -26,6 +26,7 @@ const browser = await puppeteer.launch({
     '--enable-webgl',
     '--use-gl=angle',
     '--use-angle=swiftshader-webgl',
+    '--enable-unsafe-swiftshader',
     '--ignore-gpu-blocklist',
     '--disable-gpu-driver-bug-workarounds',
     '--enable-unsafe-webgpu',
@@ -37,7 +38,7 @@ page.on('console', msg => console.log('[browser]', msg.text()));
 page.on('pageerror', err => console.error('[page error]', err.message));
 
 await page.setViewport({ width: 1280, height: 720 });
-await page.goto(`http://localhost:${PORT}/scene.html`, { waitUntil: 'networkidle0', timeout: 30000 });
+await page.goto(`http://localhost:${PORT}/scene.html`, { waitUntil: 'load', timeout: 30000 });
 
 // Wait for model to load
 console.log('Waiting for model...');
@@ -46,6 +47,9 @@ console.log('Model ready. Capturing frames...');
 
 // Give it one extra second to fully initialize
 await page.evaluate(() => new Promise(r => setTimeout(r, 500)));
+
+// Disable rAF loop and reset state to frame 0 for clean capture
+await page.evaluate('window.prepareCapture && window.prepareCapture()');
 
 // Capture frames
 let frameNum = 0;
@@ -75,7 +79,7 @@ server.close();
 
 // Encode video with FFmpeg
 console.log('Encoding video...');
-const ffmpegCmd = `ffmpeg -y -framerate 30 -i "${FRAMES_DIR}/frame_%05d.png" -c:v libx264 -pix_fmt yuv420p -crf 20 "${OUTPUT}"`;
+const ffmpegCmd = `ffmpeg -y -framerate 60 -i "${FRAMES_DIR}/frame_%05d.png" -c:v libx264 -pix_fmt yuv420p -crf 20 "${OUTPUT}"`;
 execSync(ffmpegCmd, { stdio: 'inherit' });
 
 console.log(`\nVideo saved to: ${OUTPUT}`);
