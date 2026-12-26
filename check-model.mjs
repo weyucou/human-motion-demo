@@ -1,11 +1,8 @@
-import * as THREE from 'three';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { readFileSync } from 'fs';
 
-const data = readFileSync('./models/Soldier.glb');
-const loader = new GLTFLoader();
+// Reads the GLB's JSON chunk directly: GLTFLoader needs browser APIs to load textures.
+const data = readFileSync(process.argv[2] ?? './models/Soldier.glb');
+const gltf = JSON.parse(data.toString('utf8', 20, 20 + data.readUInt32LE(12)));
 
-loader.parse(data.buffer, '', (gltf) => {
-  console.log('Animations:', gltf.animations.map((a, i) => `${i}: ${a.name}`));
-  console.log('Scene children:', gltf.scene.children.map(c => c.name));
-}, (err) => console.error(err));
+console.log('Animations:', (gltf.animations ?? []).map((a, i) => `${i}: ${a.name}`));
+console.log('Scene children:', gltf.scenes[gltf.scene ?? 0].nodes.map(i => gltf.nodes[i].name));
